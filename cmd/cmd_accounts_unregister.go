@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/go-acme/lego/v5/certcrypto"
 	"github.com/go-acme/lego/v5/cmd/internal/flags"
@@ -24,10 +25,30 @@ func createAccountUnregister() *cli.Command {
 }
 
 func accountUnregister(ctx context.Context, cmd *cli.Command) error {
+	accountID := storage.GetEffectiveAccountID(cmd.String(flags.FlgEmail), cmd.String(flags.FlgAccountID))
+
+	basePath := cmd.String(flags.FlgPath)
+
+	server := cmd.String(flags.FlgServer)
+
+	if !cmd.IsSet(flags.FlgServer) {
+		// an account ID is only unique among the accounts of one server, and the servers are
+		// folders in the storage, so the account is looked up by its ID in every folder
+		accounts, err := readAccounts(basePath)
+		if err != nil {
+			return fmt.Errorf("read the accounts: %w", err)
+		}
+
+		server, err = resolveAccountServer(accounts, accountID)
+		if err != nil {
+			return err
+		}
+	}
+
 	log.Info("Unregistering account.",
-		slog.String("account", storage.GetEffectiveAccountID(cmd.String(flags.FlgEmail), cmd.String(flags.FlgAccountID))),
+		slog.String("account", accountID),
 		slog.String("email", cmd.String(flags.FlgEmail)),
-		slog.String("server", cmd.String(flags.FlgServer)),
+		slog.String("server", server),
 	)
 
 	if !prompt.Confirm("Do you want to proceed?") {
@@ -40,11 +61,9 @@ func accountUnregister(ctx context.Context, cmd *cli.Command) error {
 		return err
 	}
 
-	basePath := cmd.String(flags.FlgPath)
-
 	accountsStorage := storage.NewAccountsStorage(basePath)
 
-	exists, err := accountsStorage.Exists(cmd.String(flags.FlgServer), cmd.String(flags.FlgEmail), cmd.String(flags.FlgAccountID))
+	exists, err := accountsStorage.Exists(server, cmd.String(flags.FlgEmail), cmd.String(flags.FlgAccountID))
 	if err != nil {
 		return fmt.Errorf("exist account: %w", err)
 	}
@@ -53,7 +72,7 @@ func accountUnregister(ctx context.Context, cmd *cli.Command) error {
 		return errors.New("account does not exist")
 	}
 
-	account, err := accountsStorage.Get(cmd.String(flags.FlgServer), keyType, cmd.String(flags.FlgEmail), cmd.String(flags.FlgAccountID))
+	account, err := accountsStorage.Get(server, keyType, cmd.String(flags.FlgEmail), cmd.String(flags.FlgAccountID))
 	if err != nil {
 		return fmt.Errorf("get account: %w", err)
 	}
@@ -80,4 +99,31 @@ func accountUnregister(ctx context.Context, cmd *cli.Command) error {
 	}
 
 	return nil
+}
+
+// resolveAccountServer returns the server of the only stored account with this ID.
+// It returns an empty string when no account has this ID, so that the caller keeps the server
+// from the command line (the default one), and an error when several servers have such an account.
+func resolveAccountServer(accounts []ListAccount, accountID string) (string, error) {
+	var servers []string
+
+	seen := map[string]bool{}
+
+	for _, account := range accounts {
+		if account.GetID() != accountID || account.Server == "" || seen[account.Server] {
+			continue
+		}
+
+		seen[account.Server] = true
+		servers = append(servers, account.Server)
+	}
+
+	switch len(servers) {
+	case 0:
+		return "", nil
+	case 1:
+		return servers[0], nil
+	default:
+		return "", fmt.Errorf("several accounts are named %q (%s): add --server to choose one", accountID, strings.Join(servers, ", "))
+	}
 }
